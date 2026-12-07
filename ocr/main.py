@@ -3,8 +3,12 @@ import logging
 import os
 import re
 import ssl
+import time
+from contextvars import ContextVar
 from io import BytesIO
+from pathlib import Path
 from typing import List
+from uuid import uuid4
 
 import aiohttp
 import numpy as np
@@ -20,11 +24,19 @@ os.environ.setdefault("FLAGS_use_mkldnn", "0")
 
 from paddleocr import PaddleOCR
 
+OCR_CPU_THREADS = int(os.getenv("OCR_CPU_THREADS", "4"))
+OCR_ROI_LEFT_RATIO = 0.45
+OCR_ROI_HEIGHT_RATIO = 0.40
+
 # Детальное логирование
 logging.basicConfig(
     level=logging.DEBUG, format="%(asctime)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.DEBUG)
+ocr_log_context: ContextVar[str | None] = ContextVar(
+    "ocr_log_context", default=None
+)
 
 ssl._create_default_https_context = ssl._create_unverified_context
 
@@ -47,7 +59,7 @@ safe_runtime_kwargs = {
     "enable_hpi": False,
     "enable_mkldnn": False,
     "enable_cinn": False,
-    "cpu_threads": 8,
+    "cpu_threads": OCR_CPU_THREADS,
 }
 
 try:
@@ -62,8 +74,8 @@ pool_instance = None
 class DebugCoordinateExtractor:
     def __init__(self):
         self.original_patterns = {
-            False: r"([1-9]\d[.,]\d{4,6})",  # Оригинальный паттерн для coord_status=False
-            True: r"([1-9]\d{0,2}[.,]\d{4,6})",  # Тайланд: 13.xxx и 100.xxx
+            False: r"([+\-]?[1-9]\d[.,]\d{4,6})",  # Оригинальный паттерн для coord_status=False
+            True: r"([+\-]?[1-9]\d{0,2}[.,]\d{4,6})",  # Тайланд: 13.xxx и 100.xxx
         }
 
         # Черный список для фильтрации ложных срабатываний
@@ -215,11 +227,11 @@ class DebugCoordinateExtractor:
 
         if coord_status:
             patterns = [
-                r"[1-9]\d{0,2}[.,]\d{4,8}",  # Тайланд: 13.xxx и 100.xxx
+                r"(?<!\d)[+\-]?[1-9]\d{0,2}[.,]\d{4,8}(?!\d)",  # Тайланд: 13.xxx и 100.xxx
             ]
         else:
             patterns = [
-                r"[1-9]\d[.,]\d{4,8}",  # Оригинальный + расширенный
+                r"(?<!\d)[+\-]?[1-9]\d[.,]\d{4,8}(?!\d)",  # Оригинальный + расширенный
             ]
 
         ordered_candidates = []
@@ -227,7 +239,7 @@ class DebugCoordinateExtractor:
             matches = re.finditer(pattern, normalized_text)
             for match in matches:
                 coord = match.group()
-                coord = coord.replace(",", ".")
+                coord = coord.replace(",", ".").lstrip("+")
 
                 # Пропускаем явные ложные срабатывания
                 if self.is_false_positive(validation_text, coord):
@@ -275,11 +287,23 @@ class DebugCoordinateExtractor:
     def is_false_positive(self, text: str, coord: str) -> bool:
         """Проверка на ложное срабатывание"""
         text_lower = text.lower()
+        normalized_coord = coord.lower().replace(",", ".").lstrip("+")
 
-        # Проверка по черному списку паттернов
+        # Отбрасываем координату, только если она сама входит в
+        # черносписочный фрагмент. Дата в соседней части OCR-блока
+        # не должна скрывать валидные координаты из того же блока.
         for pattern in self.blacklist_patterns:
-            if re.search(pattern, text_lower):
-                return True
+            for match in re.finditer(pattern, text_lower):
+                blacklisted_fragment = match.group().replace(",", ".")
+                compact_coord = re.sub(r"\D", "", normalized_coord)
+                compact_fragment = re.sub(
+                    r"\D", "", blacklisted_fragment
+                )
+                if (
+                    normalized_coord in blacklisted_fragment
+                    or compact_coord in compact_fragment
+                ):
+                    return True
 
         # Специфичные проверки для координат
         if re.match(
@@ -375,6 +399,89 @@ def _describe_ocr_raw_result(raw_result) -> str:
     return f"items={total}, first_type={type(first).__name__}"
 
 
+def _predict_ocr(image: np.ndarray, side_len: int = 1536):
+    """Запускает OCR с едиными параметрами детектора."""
+    return ocr.predict(
+        image,
+        text_det_limit_side_len=side_len,
+        text_det_limit_type="max",
+        text_det_thresh=0.2,
+        text_det_box_thresh=0.3,
+        text_rec_score_thresh=0.0,
+    )
+
+
+def _crop_coordinate_region(img: Image.Image) -> Image.Image:
+    """Вырезает область, где приложение размещает координаты."""
+    width, height = img.size
+    left = int(width * OCR_ROI_LEFT_RATIO)
+    bottom = max(1, int(height * OCR_ROI_HEIGHT_RATIO))
+    return img.crop((left, 0, width, bottom))
+
+
+def _find_coordinate_pair(
+    ocr_results: List[tuple], coord_status: bool
+) -> List[str] | None:
+    """Ищет готовую пару координат в результате быстрого OCR-прохода."""
+    single_coordinates = []
+    labeled_coordinates = {}
+
+    for index, (_, text, _) in enumerate(ocr_results):
+        text_variants = [text]
+        if index + 1 < len(ocr_results):
+            next_text = str(ocr_results[index + 1][1]).strip()
+            if re.fullmatch(r"[+\-]?\d{1,2}", str(text).strip()) and re.match(
+                r"\d{4,10}", next_text
+            ):
+                text_variants.append(f"{str(text).strip()}{next_text}")
+
+        original_coordinates = []
+        improved_coordinates = []
+        for text_variant in text_variants:
+            labeled_coordinates.update(
+                debug_extractor.extract_labeled_dms_coordinates(text_variant)
+            )
+            original_coordinates.extend(
+                debug_extractor.extract_coordinates_original(
+                    text_variant, coord_status
+                )
+            )
+            improved_coordinates.extend(
+                debug_extractor.extract_coordinates_improved(
+                    text_variant, coord_status
+                )
+            )
+
+        original_coordinates = list(dict.fromkeys(original_coordinates))
+        improved_coordinates = list(dict.fromkeys(improved_coordinates))
+
+        if len(original_coordinates) == 2:
+            return [
+                coordinate.replace(",", ".")
+                for coordinate in original_coordinates
+            ]
+        if len(improved_coordinates) == 2:
+            return [
+                coordinate.replace(",", ".").lstrip("+")
+                for coordinate in improved_coordinates
+            ]
+        if len(original_coordinates) == 1:
+            single_coordinates.append(original_coordinates[0])
+        elif len(improved_coordinates) == 1:
+            single_coordinates.append(improved_coordinates[0])
+
+    if {"lat", "long"}.issubset(labeled_coordinates):
+        return [labeled_coordinates["lat"], labeled_coordinates["long"]]
+
+    if len(single_coordinates) == 2:
+        return [
+            coordinate.replace(",", ".")
+            for coordinate in single_coordinates
+        ]
+
+    return None
+
+
 async def process_img(
     img_link: str,
     semaphore: asyncio.Semaphore,
@@ -401,18 +508,32 @@ async def process_img(
                         return f"Ошибка - {img_link}"
 
             img = Image.open(BytesIO(img_data))
+
+            # В используемом приложении координаты находятся в правой верхней
+            # области. Сначала проверяем только её, а при неудаче запускаем
+            # прежний полноразмерный pipeline без потери качества.
+            roi_started_at = time.perf_counter()
+            roi = _crop_coordinate_region(img)
+            roi_processed = debug_extractor.enhance_image_quality(roi)
+            roi_result = _predict_ocr(roi_processed)
+            roi_ocr_results = _extract_ocr_results(roi_result)
+            roi_coordinates = _find_coordinate_pair(
+                roi_ocr_results, coord_status
+            )
+            logger.info(
+                "Быстрый OCR-проход: blocks=%s elapsed=%.3fs found=%s",
+                len(roi_ocr_results),
+                time.perf_counter() - roi_started_at,
+                roi_coordinates is not None,
+            )
+            if roi_coordinates is not None:
+                return {img_link: roi_coordinates}
+
             img_processed = debug_extractor.enhance_image_quality(img)
 
             # Распознавание текста через PaddleOCR PP-OCRv6.
             # Для скриншотов с мелким текстом делаем более чувствительный проход.
-            result = ocr.predict(
-                img_processed,
-                text_det_limit_side_len=1536,
-                text_det_limit_type="max",
-                text_det_thresh=0.2,
-                text_det_box_thresh=0.3,
-                text_rec_score_thresh=0.0,
-            )
+            result = _predict_ocr(img_processed)
             ocr_results = _extract_ocr_results(result)
             if not ocr_results:
                 logger.debug(
@@ -427,14 +548,7 @@ async def process_img(
                         (w * 2, h * 2), Image.Resampling.LANCZOS
                     )
                 )
-                result = ocr.predict(
-                    upscaled,
-                    text_det_limit_side_len=2048,
-                    text_det_limit_type="max",
-                    text_det_thresh=0.2,
-                    text_det_box_thresh=0.3,
-                    text_rec_score_thresh=0.0,
-                )
+                result = _predict_ocr(upscaled, side_len=2048)
                 ocr_results = _extract_ocr_results(result)
                 if not ocr_results:
                     logger.debug(
@@ -444,14 +558,7 @@ async def process_img(
             if not ocr_results:
                 # Фолбэк: пробуем оригинал без усиления, если препроцессинг "пережал" картинку.
                 original_rgb = np.array(img.convert("RGB"))
-                result = ocr.predict(
-                    original_rgb,
-                    text_det_limit_side_len=1536,
-                    text_det_limit_type="max",
-                    text_det_thresh=0.2,
-                    text_det_box_thresh=0.3,
-                    text_rec_score_thresh=0.0,
-                )
+                result = _predict_ocr(original_rgb)
                 ocr_results = _extract_ocr_results(result)
                 if not ocr_results:
                     logger.debug(
@@ -592,8 +699,64 @@ async def process_img(
 task_list = set()
 
 
-async def check_img(img_urls: list, coord_status: bool = False) -> list:
+class TaskLogFilter(logging.Filter):
+    """Пропускает в файл только логи текущей OCR-задачи."""
+
+    def __init__(self, context_id: str):
+        super().__init__()
+        self.context_id = context_id
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return ocr_log_context.get() == self.context_id
+
+
+def create_task_log_handler(
+    log_path: str | Path, context_id: str
+) -> logging.FileHandler:
+    """Создаёт файловый handler для одной OCR-задачи."""
+    path = Path(log_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(path, mode="w", encoding="utf-8")
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s - %(levelname)s - %(message)s"
+        )
+    )
+    handler.addFilter(TaskLogFilter(context_id))
+    return handler
+
+
+async def check_img(
+    img_urls: list,
+    coord_status: bool = False,
+    diagnostic_log_path: str | Path | None = None,
+) -> list:
     """PaddleOCR PP-OCRv6 смотрит фотографию и ищет координаты на нём"""
+
+    if diagnostic_log_path is None:
+        return await _check_img(img_urls, coord_status)
+
+    context_id = uuid4().hex
+    context_token = ocr_log_context.set(context_id)
+    handler = create_task_log_handler(diagnostic_log_path, context_id)
+    logger.addHandler(handler)
+    try:
+        logger.info(
+            "Начата OCR-задача: images=%s coord_status=%s",
+            len(img_urls),
+            coord_status,
+        )
+        return await _check_img(img_urls, coord_status)
+    finally:
+        logger.info("Завершена OCR-задача")
+        logger.removeHandler(handler)
+        handler.close()
+        ocr_log_context.reset(context_token)
+
+
+async def _check_img(img_urls: list, coord_status: bool = False) -> list:
+    """Запускает OCR для списка изображений."""
 
     semaphore = asyncio.Semaphore(4)
     tasks = [

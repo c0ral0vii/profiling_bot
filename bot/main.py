@@ -61,6 +61,7 @@ MAP_ROOT_PATH = Path("map/generate_map").resolve()
 TELEGRAM_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 MAP_MAX_SIZE_BYTES = 48 * 1024 * 1024
 MAP_HTML_OVERHEAD_BYTES = 512 * 1024
+DIAGNOSTIC_LOG_FILENAME = "ocr-diagnostic.log"
 
 static_server_runner: web.AppRunner | None = None
 
@@ -249,8 +250,16 @@ async def process_user_task(task: UserTask):
             f" ✅Изображений: {len(img_urls)}, получаем координаты..."
         )
 
+        diagnostic_log_path = (
+            MAP_ROOT_PATH
+            / str(task.user_id)
+            / "temp"
+            / DIAGNOSTIC_LOG_FILENAME
+        )
         result = await check_img(
-            img_urls=img_urls, coord_status=task.coord_status
+            img_urls=img_urls,
+            coord_status=task.coord_status,
+            diagnostic_log_path=diagnostic_log_path,
         )
         await msg.edit_text(" ✅Координаты получены, создаём карту...")
 
@@ -285,6 +294,15 @@ async def process_user_task(task: UserTask):
             map_path=map_path,
             caption=caption,
         )
+        if should_send_diagnostic_log(
+            found_count=len(original_coords), total_count=len(img_urls)
+        ):
+            await send_diagnostic_log(
+                message=task.message,
+                log_path=diagnostic_log_path,
+                found_count=len(original_coords),
+                total_count=len(img_urls),
+            )
     except asyncio.CancelledError:
         await safe_delete_message(msg)
         raise
@@ -740,6 +758,33 @@ async def send_map_document(
     await message.reply_document(
         FSInputFile(path=str(send_path)),
         caption=caption,
+    )
+
+
+def should_send_diagnostic_log(
+    found_count: int, total_count: int
+) -> bool:
+    """Проверяет, что координаты найдены менее чем у 50% фото."""
+    return total_count > 0 and found_count * 2 < total_count
+
+
+async def send_diagnostic_log(
+    message: Message,
+    log_path: Path,
+    found_count: int,
+    total_count: int,
+) -> None:
+    """Отправляет OCR-лог при низкой доле найденных координат."""
+    if not log_path.is_file():
+        logger.warning("Не найден OCR-лог: path=%s", log_path)
+        return
+
+    await message.reply_document(
+        FSInputFile(path=str(log_path)),
+        caption=(
+            "OCR-лог: координаты найдены менее чем у 50% "
+            f"фотографий ({found_count}/{total_count})."
+        ),
     )
 
 

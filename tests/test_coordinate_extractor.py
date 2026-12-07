@@ -1,0 +1,136 @@
+import asyncio
+import importlib
+import sys
+from types import ModuleType
+
+from PIL import Image
+
+
+class PaddleOCRStub:
+    def __init__(self, **kwargs):
+        pass
+
+
+paddleocr_stub = ModuleType("paddleocr")
+paddleocr_stub.PaddleOCR = PaddleOCRStub
+sys.modules["paddleocr"] = paddleocr_stub
+
+ocr_main = importlib.import_module("ocr.main")
+
+
+def test_extracts_coordinates_with_explicit_plus_signs():
+    text = "+56.827298,+35.927153"
+
+    assert ocr_main.debug_extractor.extract_coordinates_improved(text) == [
+        "56.827298",
+        "35.927153",
+    ]
+
+
+def test_date_in_same_ocr_block_does_not_hide_coordinates():
+    text = "03/12/2026 +56.827298,+35.927153 address"
+
+    assert ocr_main.debug_extractor.extract_coordinates_original(text) == [
+        "+56.827298",
+        "+35.927153",
+    ]
+    assert ocr_main.debug_extractor.extract_coordinates_improved(text) == [
+        "56.827298",
+        "35.927153",
+    ]
+
+
+def test_keeps_previous_coordinate_formats():
+    extractor = ocr_main.debug_extractor
+
+    assert extractor.extract_coordinates_improved("55.814349,37.242142") == [
+        "55.814349",
+        "37.242142",
+    ]
+    assert extractor.extract_coordinates_improved("55:814349|37:242142") == [
+        "55.814349",
+        "37.242142",
+    ]
+    assert extractor.extract_coordinates_improved("-55.814349,-37.242142") == [
+        "-55.814349",
+        "-37.242142",
+    ]
+
+
+def test_blacklisted_value_is_still_rejected():
+    extractor = ocr_main.debug_extractor
+
+    assert extractor.is_false_positive("height 55.814349m", "55.814349")
+    assert extractor.is_false_positive("accuracy 55.814349%", "55.814349")
+
+
+def test_check_img_writes_separate_diagnostic_log(monkeypatch, tmp_path):
+    async def check_img_stub(img_urls, coord_status):
+        ocr_main.logger.info("OCR test entry")
+        return [{"photo.jpg": ["56.827298", "35.927153"]}, "1/1"]
+
+    monkeypatch.setattr(ocr_main, "_check_img", check_img_stub)
+    log_path = tmp_path / "ocr.log"
+
+    result = asyncio.run(
+        ocr_main.check_img(
+            ["photo.jpg"], diagnostic_log_path=log_path
+        )
+    )
+
+    assert result[-1] == "1/1"
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "Начата OCR-задача" in log_text
+    assert "OCR test entry" in log_text
+    assert "Завершена OCR-задача" in log_text
+
+
+def test_parallel_tasks_do_not_mix_diagnostic_logs(monkeypatch, tmp_path):
+    async def check_img_stub(img_urls, coord_status):
+        logger_message = f"processing {img_urls[0]}"
+        ocr_main.logger.info(logger_message)
+        await asyncio.sleep(0)
+        return [{}, "0/1"]
+
+    async def run_parallel_checks():
+        await asyncio.gather(
+            ocr_main.check_img(
+                ["first.jpg"],
+                diagnostic_log_path=tmp_path / "first.log",
+            ),
+            ocr_main.check_img(
+                ["second.jpg"],
+                diagnostic_log_path=tmp_path / "second.log",
+            ),
+        )
+
+    monkeypatch.setattr(ocr_main, "_check_img", check_img_stub)
+    asyncio.run(run_parallel_checks())
+
+    first_log = (tmp_path / "first.log").read_text(encoding="utf-8")
+    second_log = (tmp_path / "second.log").read_text(encoding="utf-8")
+    assert "first.jpg" in first_log
+    assert "second.jpg" not in first_log
+    assert "second.jpg" in second_log
+    assert "first.jpg" not in second_log
+
+
+def test_coordinate_roi_uses_upper_right_image_region():
+    image = Image.new("RGB", (100, 50))
+
+    roi = ocr_main._crop_coordinate_region(image)
+
+    assert roi.size == (55, 20)
+
+
+def test_fast_ocr_pass_extracts_coordinate_pair():
+    ocr_results = [
+        (None, "05/12/2026", 0.99),
+        (None, "+56.858406,+35.881943 ±25.79m", 0.99),
+        (None, "Учительская улица, 49", 0.99),
+    ]
+
+    assert ocr_main._find_coordinate_pair(ocr_results, False) == [
+        "+56.858406",
+        "+35.881943",
+    ]
