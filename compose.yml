@@ -5,7 +5,8 @@ services:
     env_file: .env
     environment:
       - PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
-      - OCR_CPU_THREADS=4
+      - OCR_WORKERS=3
+      - OCR_CPU_THREADS=1
     command: ./scripts/entrypoint-bot.sh
     restart: unless-stopped
     volumes:

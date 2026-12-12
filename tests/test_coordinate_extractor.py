@@ -73,9 +73,7 @@ def test_check_img_writes_separate_diagnostic_log(monkeypatch, tmp_path):
     log_path = tmp_path / "ocr.log"
 
     result = asyncio.run(
-        ocr_main.check_img(
-            ["photo.jpg"], diagnostic_log_path=log_path
-        )
+        ocr_main.check_img(["photo.jpg"], diagnostic_log_path=log_path)
     )
 
     assert result[-1] == "1/1"
@@ -134,3 +132,24 @@ def test_fast_ocr_pass_extracts_coordinate_pair():
         "+56.858406",
         "+35.881943",
     ]
+
+
+def test_ocr_pool_is_not_created_on_import():
+    assert ocr_main._ocr_pool is None
+
+
+def test_ocr_worker_count_is_positive_and_bounded():
+    assert 1 <= ocr_main.OCR_WORKERS <= 3
+
+
+def test_ocr_extract_runs_in_process_for_single_worker(monkeypatch):
+    sentinel = [(None, "55.000000", 1.0)]
+    monkeypatch.setattr(ocr_main, "OCR_WORKERS", 1)
+    monkeypatch.setattr(
+        ocr_main, "_predict_ocr", lambda image, side_len=1536: "raw-result"
+    )
+    monkeypatch.setattr(ocr_main, "_extract_ocr_results", lambda raw: sentinel)
+
+    result = asyncio.run(ocr_main._ocr_extract(None, side_len=960))
+
+    assert result == sentinel
