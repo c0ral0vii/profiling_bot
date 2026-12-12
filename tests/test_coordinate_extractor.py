@@ -150,9 +150,15 @@ def test_ocr_extract_runs_in_process_for_single_worker(monkeypatch):
     )
     monkeypatch.setattr(ocr_main, "_extract_ocr_results", lambda raw: sentinel)
 
-    result = asyncio.run(ocr_main._ocr_extract(None, side_len=960))
+    result = asyncio.run(
+        ocr_main._ocr_extract(None, side_len=960, engine="paddle")
+    )
 
     assert result == sentinel
+
+
+def test_default_engine_is_rapidocr():
+    assert ocr_main.OCR_ENGINE == "rapidocr"
 
 
 def test_rapidocr_results_are_normalized(monkeypatch):
@@ -199,3 +205,35 @@ def test_predict_rapidocr_handles_empty_result(monkeypatch):
     monkeypatch.setattr(ocr_main, "_get_rapidocr", lambda: EmptyRapidOCR())
 
     assert ocr_main._predict_rapidocr(None) == []
+
+
+def test_roi_priority_uses_default_order_without_memory(monkeypatch):
+    monkeypatch.setattr(ocr_main, "_preferred_roi", None)
+
+    regions = ocr_main._roi_regions_in_priority_order(Image.new("RGB", (100, 50)))
+
+    assert [name for name, _ in regions][:2] == ["upper-right", "lower-left"]
+    assert len(regions) == 8
+
+
+def test_roi_priority_starts_with_remembered_region(monkeypatch):
+    monkeypatch.setattr(ocr_main, "_preferred_roi", "lower-center")
+
+    names = [
+        name
+        for name, _ in ocr_main._roi_regions_in_priority_order(
+            Image.new("RGB", (100, 50))
+        )
+    ]
+
+    assert names[0] == "lower-center"
+    assert len(names) == 8
+    assert len(set(names)) == 8
+
+
+def test_remember_roi_updates_preference(monkeypatch):
+    monkeypatch.setattr(ocr_main, "_preferred_roi", None)
+
+    ocr_main._remember_roi("right-center")
+
+    assert ocr_main._preferred_roi == "right-center"

@@ -30,8 +30,6 @@ os.environ.setdefault(
 os.environ.setdefault("FLAGS_use_mkldnn", "0")
 
 
-from paddleocr import PaddleOCR
-
 # Число параллельных процессов OCR. 0 = авто: на 4 ядрах это 3 воркера.
 OCR_WORKERS = int(os.getenv("OCR_WORKERS", "0"))
 
@@ -43,11 +41,11 @@ _default_threads = max(1, (os.cpu_count() or 2) // OCR_WORKERS)
 
 OCR_CPU_THREADS = int(os.getenv("OCR_CPU_THREADS", str(_default_threads)))
 
-# Движок OCR: "paddle" (по умолчанию) или "rapidocr" (ONNX Runtime).
-OCR_ENGINE = os.getenv("OCR_ENGINE", "paddle").strip().lower()
+# Движок OCR: "rapidocr" (по умолчанию) или "paddle" (запасной, ленивый).
+OCR_ENGINE = os.getenv("OCR_ENGINE", "rapidocr").strip().lower()
 
 if OCR_ENGINE not in {"paddle", "rapidocr"}:
-    OCR_ENGINE = "paddle"
+    OCR_ENGINE = "rapidocr"
 
 OCR_ROI_LEFT_RATIO = 0.45
 
@@ -112,6 +110,8 @@ def _get_ocr() -> "PaddleOCR":
     if _ocr_instance is None:
         with _ocr_lock:
             if _ocr_instance is None:
+                from paddleocr import PaddleOCR
+
                 try:
                     _ocr_instance = PaddleOCR(**ocr_kwargs, **safe_runtime_kwargs)
 
@@ -753,6 +753,51 @@ def _crop_right_center_coordinate_region(img: Image.Image) -> Image.Image:
     return img.crop((left, top, width, bottom))
 
 
+_ROI_CROPPERS = (
+    ("upper-right", _crop_coordinate_region),
+    ("lower-left", _crop_bottom_left_coordinate_region),
+    ("upper-left", _crop_top_left_coordinate_region),
+    ("lower-right", _crop_bottom_right_coordinate_region),
+    ("upper-center", _crop_top_center_coordinate_region),
+    ("lower-center", _crop_bottom_center_coordinate_region),
+    ("left-center", _crop_left_center_coordinate_region),
+    ("right-center", _crop_right_center_coordinate_region),
+)
+
+# Область, где в прошлый раз нашлись координаты: с неё начинаем перебор.
+_preferred_roi: str | None = None
+
+_preferred_roi_lock = threading.Lock()
+
+
+def _remember_roi(roi_name: str) -> None:
+    """Запоминает ROI-область, где нашлись координаты."""
+
+    global _preferred_roi
+
+    with _preferred_roi_lock:
+        if _preferred_roi != roi_name:
+            logger.info("ROI-память: теперь стартуем с области '%s'", roi_name)
+            _preferred_roi = roi_name
+
+
+def _roi_regions_in_priority_order(
+    img: Image.Image,
+) -> list[tuple[str, Image.Image]]:
+    """Возвращает ROI-области в порядке проверки: запомненная — первой."""
+
+    with _preferred_roi_lock:
+        preferred = _preferred_roi
+
+    if preferred is None:
+        ordered = list(_ROI_CROPPERS)
+    else:
+        ordered = [item for item in _ROI_CROPPERS if item[0] == preferred]
+        ordered += [item for item in _ROI_CROPPERS if item[0] != preferred]
+
+    return [(name, cropper(img)) for name, cropper in ordered]
+
+
 def _bbox_to_xyxy(bbox) -> tuple[int, int, int, int] | None:
     """Convert PaddleOCR rectangle or polygon boxes to image coordinates."""
     if bbox is None:
@@ -928,16 +973,7 @@ async def process_img(
             roi_started_at = time.perf_counter()
             roi_coordinates = None
             fast_roi_passes = 0
-            for roi_name, roi in (
-                ("upper-right", _crop_coordinate_region(img)),
-                ("lower-left", _crop_bottom_left_coordinate_region(img)),
-                ("upper-left", _crop_top_left_coordinate_region(img)),
-                ("lower-right", _crop_bottom_right_coordinate_region(img)),
-                ("upper-center", _crop_top_center_coordinate_region(img)),
-                ("lower-center", _crop_bottom_center_coordinate_region(img)),
-                ("left-center", _crop_left_center_coordinate_region(img)),
-                ("right-center", _crop_right_center_coordinate_region(img)),
-            ):
+            for roi_name, roi in _roi_regions_in_priority_order(img):
                 roi_processed = debug_extractor.enhance_image_quality(roi)
                 roi_results = await _ocr_extract(roi_processed, engine=ocr_engine)
                 fast_roi_passes += 1
@@ -949,6 +985,7 @@ async def process_img(
                     roi_coordinates is not None,
                 )
                 if roi_coordinates is not None:
+                    _remember_roi(roi_name)
                     logger.info(
                         "Координаты найдены в ROI: region=%s passes=%s elapsed=%.3fs",
                         roi_name,

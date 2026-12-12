@@ -1,8 +1,9 @@
 import aiofiles
 
 
-async def create_html(coords: dict, user: int):
+async def create_html(coords: dict, user: int, failed_images: list | None = None):
     coords = {url: coord for url, coord in coords.items() if len(coord) >= 2}
+    failed_images = failed_images or []
 
     html_one = """<!DOCTYPE HTML>
 <html lang="en">
@@ -55,11 +56,89 @@ async def create_html(coords: dict, user: int):
             background: #4CAF50;
             color: white;
         }
+        .failed-toggle {
+            position: fixed;
+            right: 12px;
+            bottom: 12px;
+            z-index: 1001;
+            width: 42px;
+            height: 42px;
+            padding: 0;
+            border-radius: 50%;
+            border: 2px solid rgba(0,0,0,0.2);
+            background: rgba(255,255,255,0.92);
+            color: #333;
+            font-size: 18px;
+            line-height: 1;
+            cursor: pointer;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 1px 5px rgba(0,0,0,0.35);
+        }
+        .failed-toggle:hover {
+            background: #f0f0f0;
+        }
+        .failed-badge {
+            position: absolute;
+            top: -6px;
+            right: -6px;
+            min-width: 18px;
+            height: 18px;
+            padding: 0 4px;
+            border-radius: 9px;
+            background: #e53935;
+            color: #fff;
+            font-size: 11px;
+            font-weight: bold;
+            line-height: 18px;
+            text-align: center;
+        }
+        .failed-panel {
+            position: fixed;
+            right: 12px;
+            bottom: 64px;
+            z-index: 1000;
+            width: 320px;
+            max-width: 92vw;
+            max-height: 60vh;
+            overflow-y: auto;
+            background: rgba(28,28,28,0.94);
+            color: #eee;
+            border-radius: 10px;
+            padding: 10px;
+            display: none;
+            box-shadow: 0 2px 12px rgba(0,0,0,0.5);
+        }
+        .failed-panel h4 {
+            margin: 0 0 8px;
+            font-size: 14px;
+        }
+        .failed-item {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 6px;
+        }
+        .failed-item img {
+            width: 60px;
+            height: 46px;
+            object-fit: cover;
+            border-radius: 4px;
+            flex: 0 0 auto;
+        }
+        .failed-item a {
+            color: #7fd1ff;
+            font-size: 12px;
+            word-break: break-all;
+        }
     </style>
 </head>
 <body>
     <div id="map"></div>
     <button class="filter-button" id="filterButton" onclick="toggleFilter()">📍 Расстояние < 20м</button>
+    <button class="failed-toggle" id="failedToggle" title="Фото без координат">📷<span class="failed-badge" id="failedBadge">0</span></button>
+    <div class="failed-panel" id="failedPanel"></div>
     <script>"""
     html_two = r"""
         const markerGroups = [];
@@ -217,11 +296,34 @@ async def create_html(coords: dict, user: int):
                 }
             });
         }
+
+        // Кнопка "фото без координат" (справа снизу, по умолчанию закрыта)
+        (function () {
+            const btn = document.getElementById('failedToggle');
+            const panel = document.getElementById('failedPanel');
+            const images = Array.isArray(failedImages) ? failedImages : [];
+            if (!btn || !panel || images.length === 0) return;
+
+            btn.style.display = 'flex';
+            document.getElementById('failedBadge').textContent = images.length;
+
+            panel.innerHTML = '<h4>Фото без координат: ' + images.length + '</h4>' +
+                images.map(function (src) {
+                    return '<div class="failed-item">' +
+                        '<img src="' + src + '" alt="" />' +
+                        '<a href="' + src + '" target="_blank" rel="noopener">открыть фото</a>' +
+                        '</div>';
+                }).join('');
+
+            btn.addEventListener('click', function () {
+                panel.style.display = (panel.style.display === 'block') ? 'none' : 'block';
+            });
+        })();
     </script>
 </body>
 </html>"""
 
-    options = f"var coordinates = {coords};"
+    options = f"var coordinates = {coords}; var failedImages = {failed_images};"
     gen_map = f"map/generate_map/{user}/leaflet.html"
 
     async with aiofiles.open(gen_map, "w", encoding="utf-8") as file:

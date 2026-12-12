@@ -25,7 +25,6 @@ from kb.main_menu import main_menu_keyboard
 from map.files import create_new_user
 from map.main import create_html
 from map.parsing import get_imgs, get_imgs_from_5sek, is_5sek_url
-from ocr.main import OCR_ENGINE as DEFAULT_OCR_ENGINE
 from ocr.main import check_img
 
 dp = Dispatcher()
@@ -38,7 +37,6 @@ class UserTask:
     user_id: int
     url: str
     coord_status: bool
-    ocr_engine: str = DEFAULT_OCR_ENGINE
 
 
 user_queues: dict[int, deque[UserTask]] = {}
@@ -89,15 +87,10 @@ async def login(message: Message, state: FSMContext):
         if not data.get("coord_status"):
             await state.update_data(coord_status=False)
             data = await state.get_data()
-        if not data.get("ocr_engine"):
-            await state.update_data(ocr_engine=DEFAULT_OCR_ENGINE)
-            data = await state.get_data()
 
         await message.answer(
             "Вы ввели правильный пароль, можете пользоваться ботом..",
-            reply_markup=await main_menu_keyboard(
-                data.get("coord_status"), data.get("ocr_engine")
-            ),
+            reply_markup=await main_menu_keyboard(data.get("coord_status")),
         )
         await state.set_state(Auth.auth)
     else:
@@ -125,6 +118,28 @@ async def stop_func(message: Message, state: FSMContext):
         await message.answer(f"Ошибка - {e}")
 
 
+@dp.message(CommandStart(), Auth.auth)
+async def start_authed(message: Message, state: FSMContext):
+    """Показывает меню для уже авторизованного пользователя"""
+
+    data = await state.get_data()
+    await message.answer(
+        "Меню:",
+        reply_markup=await main_menu_keyboard(data.get("coord_status")),
+    )
+
+
+@dp.message(Command("cancel"), Auth.auth)
+async def cancel_func(message: Message, state: FSMContext):
+    """Отмена текущих задач пользователя"""
+
+    try:
+        result = await stop_user_tasks(message.from_user.id)
+        await message.answer(result)
+    except Exception as e:
+        await message.answer(f"Ошибка - {e}")
+
+
 @dp.message(F.text == "Включить/выключить проверку Тайланда", Auth.auth)
 async def change_coord_status(message: Message, state: FSMContext):
     """Изменение координат"""
@@ -138,28 +153,27 @@ async def change_coord_status(message: Message, state: FSMContext):
 
     await message.answer(
         "Координаты с одной цифрой: " + ("✅" if new_status else "❌"),
-        reply_markup=await main_menu_keyboard(
-            new_status, data.get("ocr_engine")
-        ),
+        reply_markup=await main_menu_keyboard(data.get("coord_status")),
     )
 
 
-@dp.message(F.text.startswith("Движок OCR:"), Auth.auth)
-async def change_ocr_engine(message: Message, state: FSMContext):
-    """Переключает движок OCR между PaddleOCR и RapidOCR"""
+@dp.message(F.text.startswith("Тайланд:"), Auth.auth)
+async def thailand_label(message: Message, state: FSMContext):
+    """Кнопка-индикатор режима Тайланда: просто обновляет меню"""
 
     data = await state.get_data()
-    current = data.get("ocr_engine") or DEFAULT_OCR_ENGINE
-    new_engine = "rapidocr" if current == "paddle" else "paddle"
-
-    await state.update_data(ocr_engine=new_engine)
-    data = await state.get_data()
-
     await message.answer(
-        f"Движок OCR: {new_engine}",
-        reply_markup=await main_menu_keyboard(
-            data.get("coord_status"), new_engine
-        ),
+        "Меню:",
+        reply_markup=await main_menu_keyboard(data.get("coord_status")),
+    )
+
+
+@dp.message(Auth.auth, F.text.startswith("/"))
+async def unknown_command(message: Message, state: FSMContext):
+    """Подсказка для неизвестных команд вместо сообщения про ссылку"""
+
+    await message.reply(
+        "Неизвестная команда. Доступные: /start, /help, /stop, /cancel."
     )
 
 
@@ -185,7 +199,6 @@ async def check_function(message: Message, state: FSMContext, url: str):
         message=message,
         url=url,
         coord_status=data.get("coord_status", False),
-        ocr_engine=data.get("ocr_engine") or DEFAULT_OCR_ENGINE,
     )
 
     if queued_before > 0:
@@ -195,7 +208,7 @@ async def check_function(message: Message, state: FSMContext, url: str):
 
 
 async def enqueue_user_task(
-    message: Message, url: str, coord_status: bool, ocr_engine: str | None = None
+    message: Message, url: str, coord_status: bool
 ) -> int:
     """Добавляет задачу пользователя в очередь и запускает воркер при необходимости."""
     user_id = message.from_user.id
@@ -204,7 +217,6 @@ async def enqueue_user_task(
         user_id=user_id,
         url=url,
         coord_status=coord_status,
-        ocr_engine=ocr_engine or DEFAULT_OCR_ENGINE,
     )
 
     async with user_queue_lock:
@@ -290,12 +302,12 @@ async def process_user_task(task: UserTask):
             img_urls=img_urls,
             coord_status=task.coord_status,
             diagnostic_log_path=diagnostic_log_path,
-            ocr_engine=task.ocr_engine,
         )
         await msg.edit_text(" ✅Координаты получены, создаём карту...")
 
         processed_coords = result[0]
         original_coords = dict(processed_coords)
+        failed_urls = [url for url in img_urls if url not in original_coords]
         map_path = Path(f"map/generate_map/{task.user_id}/leaflet.html")
 
         if local_url_to_path:
@@ -304,9 +316,14 @@ async def process_user_task(task: UserTask):
                 original_coords=original_coords,
                 local_url_to_path=local_url_to_path,
                 coords_urls=list(original_coords.keys()),
+                failed_urls=failed_urls,
             )
         else:
-            await create_html(coords=processed_coords, user=task.user_id)
+            await create_html(
+                coords=processed_coords,
+                user=task.user_id,
+                failed_images=failed_urls,
+            )
 
         map_size_mb = map_path.stat().st_size / (1024 * 1024)
         logger.info(
@@ -709,8 +726,11 @@ async def ensure_map_within_size_limit(
     original_coords: dict[str, list],
     local_url_to_path: dict[str, Path],
     coords_urls: list[str],
+    failed_urls: list[str] | None = None,
 ) -> tuple[dict[str, list], Path]:
     """Пересжимает карту, пока HTML не влезет в лимит Telegram."""
+    failed_urls = failed_urls or []
+    all_embed_urls = coords_urls + failed_urls
     map_path = MAP_ROOT_PATH / str(user_id) / "leaflet.html"
     budgets = [
         MAP_MAX_SIZE_BYTES - MAP_HTML_OVERHEAD_BYTES,
@@ -723,13 +743,20 @@ async def ensure_map_within_size_limit(
     for budget in budgets:
         embedded_image_map = await build_embedded_image_map(
             local_url_to_path=local_url_to_path,
-            urls_to_embed=coords_urls,
+            urls_to_embed=all_embed_urls,
             image_budget=budget,
         )
         processed_coords = apply_embedded_images(
             original_coords, embedded_image_map
         )
-        await create_html(coords=processed_coords, user=user_id)
+        failed_images = [
+            embedded_image_map.get(url, url) for url in failed_urls
+        ]
+        await create_html(
+            coords=processed_coords,
+            user=user_id,
+            failed_images=failed_images,
+        )
         if map_path.stat().st_size <= MAP_MAX_SIZE_BYTES:
             return processed_coords, map_path
 
