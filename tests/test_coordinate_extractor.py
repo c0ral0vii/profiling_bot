@@ -65,7 +65,7 @@ def test_blacklisted_value_is_still_rejected():
 
 
 def test_check_img_writes_separate_diagnostic_log(monkeypatch, tmp_path):
-    async def check_img_stub(img_urls, coord_status):
+    async def check_img_stub(img_urls, coord_status, ocr_engine=None):
         ocr_main.logger.info("OCR test entry")
         return [{"photo.jpg": ["56.827298", "35.927153"]}, "1/1"]
 
@@ -84,7 +84,7 @@ def test_check_img_writes_separate_diagnostic_log(monkeypatch, tmp_path):
 
 
 def test_parallel_tasks_do_not_mix_diagnostic_logs(monkeypatch, tmp_path):
-    async def check_img_stub(img_urls, coord_status):
+    async def check_img_stub(img_urls, coord_status, ocr_engine=None):
         logger_message = f"processing {img_urls[0]}"
         ocr_main.logger.info(logger_message)
         await asyncio.sleep(0)
@@ -153,3 +153,49 @@ def test_ocr_extract_runs_in_process_for_single_worker(monkeypatch):
     result = asyncio.run(ocr_main._ocr_extract(None, side_len=960))
 
     assert result == sentinel
+
+
+def test_rapidocr_results_are_normalized(monkeypatch):
+    calls = {}
+
+    class FakeRapidOCR:
+        def __call__(self, image, use_det=True, use_cls=True, use_rec=True):
+            calls["use_cls"] = use_cls
+            return (
+                [
+                    [[0, 0], [10, 0], [10, 5], [0, 5]],
+                    "+56.858406,+35.881943",
+                    0.97,
+                ],
+            ), [0.1]
+
+    monkeypatch.setattr(ocr_main, "_get_rapidocr", lambda: FakeRapidOCR())
+
+    result = ocr_main._predict_rapidocr(None)
+
+    assert result == [
+        ([[0, 0], [10, 0], [10, 5], [0, 5]], "+56.858406,+35.881943", 0.97)
+    ]
+    assert calls["use_cls"] is False
+
+
+def test_ocr_extract_routes_to_rapidocr(monkeypatch):
+    sentinel = [(None, "13.000000", 1.0)]
+    monkeypatch.setattr(ocr_main, "OCR_WORKERS", 1)
+    monkeypatch.setattr(
+        ocr_main, "_predict_rapidocr", lambda image, side_len=1536: sentinel
+    )
+
+    result = asyncio.run(ocr_main._ocr_extract(None, engine="rapidocr"))
+
+    assert result == sentinel
+
+
+def test_predict_rapidocr_handles_empty_result(monkeypatch):
+    class EmptyRapidOCR:
+        def __call__(self, image, use_det=True, use_cls=True, use_rec=True):
+            return None, None
+
+    monkeypatch.setattr(ocr_main, "_get_rapidocr", lambda: EmptyRapidOCR())
+
+    assert ocr_main._predict_rapidocr(None) == []

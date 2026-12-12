@@ -25,6 +25,7 @@ from kb.main_menu import main_menu_keyboard
 from map.files import create_new_user
 from map.main import create_html
 from map.parsing import get_imgs, get_imgs_from_5sek, is_5sek_url
+from ocr.main import OCR_ENGINE as DEFAULT_OCR_ENGINE
 from ocr.main import check_img
 
 dp = Dispatcher()
@@ -37,6 +38,7 @@ class UserTask:
     user_id: int
     url: str
     coord_status: bool
+    ocr_engine: str = DEFAULT_OCR_ENGINE
 
 
 user_queues: dict[int, deque[UserTask]] = {}
@@ -87,10 +89,15 @@ async def login(message: Message, state: FSMContext):
         if not data.get("coord_status"):
             await state.update_data(coord_status=False)
             data = await state.get_data()
+        if not data.get("ocr_engine"):
+            await state.update_data(ocr_engine=DEFAULT_OCR_ENGINE)
+            data = await state.get_data()
 
         await message.answer(
             "Вы ввели правильный пароль, можете пользоваться ботом..",
-            reply_markup=await main_menu_keyboard(data.get("coord_status")),
+            reply_markup=await main_menu_keyboard(
+                data.get("coord_status"), data.get("ocr_engine")
+            ),
         )
         await state.set_state(Auth.auth)
     else:
@@ -127,11 +134,32 @@ async def change_coord_status(message: Message, state: FSMContext):
     new_status = not status
 
     await state.update_data(coord_status=new_status)
-    status = (await state.get_data()).get("coord_status", False)
+    data = await state.get_data()
 
     await message.answer(
-        "Координаты с одной цифрой: " + ("✅" if status else "❌"),
-        reply_markup=await main_menu_keyboard(status),
+        "Координаты с одной цифрой: " + ("✅" if new_status else "❌"),
+        reply_markup=await main_menu_keyboard(
+            new_status, data.get("ocr_engine")
+        ),
+    )
+
+
+@dp.message(F.text.startswith("Движок OCR:"), Auth.auth)
+async def change_ocr_engine(message: Message, state: FSMContext):
+    """Переключает движок OCR между PaddleOCR и RapidOCR"""
+
+    data = await state.get_data()
+    current = data.get("ocr_engine") or DEFAULT_OCR_ENGINE
+    new_engine = "rapidocr" if current == "paddle" else "paddle"
+
+    await state.update_data(ocr_engine=new_engine)
+    data = await state.get_data()
+
+    await message.answer(
+        f"Движок OCR: {new_engine}",
+        reply_markup=await main_menu_keyboard(
+            data.get("coord_status"), new_engine
+        ),
     )
 
 
@@ -157,6 +185,7 @@ async def check_function(message: Message, state: FSMContext, url: str):
         message=message,
         url=url,
         coord_status=data.get("coord_status", False),
+        ocr_engine=data.get("ocr_engine") or DEFAULT_OCR_ENGINE,
     )
 
     if queued_before > 0:
@@ -166,7 +195,7 @@ async def check_function(message: Message, state: FSMContext, url: str):
 
 
 async def enqueue_user_task(
-    message: Message, url: str, coord_status: bool
+    message: Message, url: str, coord_status: bool, ocr_engine: str | None = None
 ) -> int:
     """Добавляет задачу пользователя в очередь и запускает воркер при необходимости."""
     user_id = message.from_user.id
@@ -175,6 +204,7 @@ async def enqueue_user_task(
         user_id=user_id,
         url=url,
         coord_status=coord_status,
+        ocr_engine=ocr_engine or DEFAULT_OCR_ENGINE,
     )
 
     async with user_queue_lock:
@@ -260,6 +290,7 @@ async def process_user_task(task: UserTask):
             img_urls=img_urls,
             coord_status=task.coord_status,
             diagnostic_log_path=diagnostic_log_path,
+            ocr_engine=task.ocr_engine,
         )
         await msg.edit_text(" ✅Координаты получены, создаём карту...")
 

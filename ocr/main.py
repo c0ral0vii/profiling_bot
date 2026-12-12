@@ -43,6 +43,12 @@ _default_threads = max(1, (os.cpu_count() or 2) // OCR_WORKERS)
 
 OCR_CPU_THREADS = int(os.getenv("OCR_CPU_THREADS", str(_default_threads)))
 
+# Движок OCR: "paddle" (по умолчанию) или "rapidocr" (ONNX Runtime).
+OCR_ENGINE = os.getenv("OCR_ENGINE", "paddle").strip().lower()
+
+if OCR_ENGINE not in {"paddle", "rapidocr"}:
+    OCR_ENGINE = "paddle"
+
 OCR_ROI_LEFT_RATIO = 0.45
 
 OCR_ROI_HEIGHT_RATIO = 0.40
@@ -118,6 +124,39 @@ def _get_ocr() -> "PaddleOCR":
 
 
 _ocr_pool: "concurrent.futures.ProcessPoolExecutor | None" = None
+
+
+# Параметры RapidOCR подобраны близко к настройкам PaddleOCR выше.
+rapidocr_kwargs = {
+    "use_cls": False,
+    "text_score": 0.0,
+    "max_side_len": 1536,
+    "det_limit_side_len": 736,
+    "det_limit_type": "min",
+    "det_thresh": 0.2,
+    "det_box_thresh": 0.3,
+    "intra_op_num_threads": OCR_CPU_THREADS,
+    "inter_op_num_threads": OCR_CPU_THREADS,
+}
+
+_rapidocr_instance = None
+
+_rapidocr_lock = threading.Lock()
+
+
+def _get_rapidocr():
+    """Ленивая инициализация RapidOCR (ONNX Runtime) только при выборе движка."""
+
+    global _rapidocr_instance
+
+    if _rapidocr_instance is None:
+        with _rapidocr_lock:
+            if _rapidocr_instance is None:
+                from rapidocr_onnxruntime import RapidOCR
+
+                _rapidocr_instance = RapidOCR(**rapidocr_kwargs)
+
+    return _rapidocr_instance
 
 
 class DebugCoordinateExtractor:
@@ -552,10 +591,50 @@ def _predict_ocr(image: np.ndarray, side_len: int = 1536):
     )
 
 
-def _ocr_worker(image: np.ndarray, side_len: int = 1536) -> List[tuple]:
-    """Процесс-воркер: прогоняет OCR и возвращает уже нормализованные результаты."""
+def _predict_rapidocr(image: np.ndarray, side_len: int = 1536) -> List[tuple]:
+    """Запускает RapidOCR и приводит результат к формату (bbox, text, score)."""
+
+    engine = _get_rapidocr()
+
+    # RapidOCR не принимает side_len на вызов: выставляем его как предельный размер.
+    engine.max_side_len = side_len
+
+    result, _ = engine(image, use_det=True, use_cls=False, use_rec=True)
+
+    normalized = []
+
+    for item in result or []:
+        if not item or len(item) < 2:
+            continue
+
+        box = item[0]
+
+        text = item[1]
+
+        score = float(item[2]) if len(item) > 2 and item[2] is not None else 0.0
+
+        normalized.append((box, str(text), score))
+
+    return normalized
+
+
+def _run_ocr_sync(
+    image: np.ndarray, side_len: int = 1536, engine: str = "paddle"
+) -> List[tuple]:
+    """Синхронно прогоняет OCR выбранным движком и нормализует результат."""
+
+    if engine == "rapidocr":
+        return _predict_rapidocr(image, side_len)
 
     return _extract_ocr_results(_predict_ocr(image, side_len))
+
+
+def _ocr_worker(
+    image: np.ndarray, side_len: int = 1536, engine: str = "paddle"
+) -> List[tuple]:
+    """Процесс-воркер: прогоняет OCR и возвращает уже нормализованные результаты."""
+
+    return _run_ocr_sync(image, side_len, engine)
 
 
 def _get_ocr_pool() -> "concurrent.futures.ProcessPoolExecutor":
@@ -572,15 +651,21 @@ def _get_ocr_pool() -> "concurrent.futures.ProcessPoolExecutor":
     return _ocr_pool
 
 
-async def _ocr_extract(image: np.ndarray, side_len: int = 1536) -> List[tuple]:
+async def _ocr_extract(
+    image: np.ndarray, side_len: int = 1536, engine: str | None = None
+) -> List[tuple]:
     """Гоняет OCR в пуле воркеров (или в текущем процессе, если воркер один)."""
 
+    engine = engine or OCR_ENGINE
+
     if OCR_WORKERS <= 1:
-        return _extract_ocr_results(_predict_ocr(image, side_len))
+        return _run_ocr_sync(image, side_len, engine)
 
     loop = asyncio.get_running_loop()
 
-    return await loop.run_in_executor(_get_ocr_pool(), _ocr_worker, image, side_len)
+    return await loop.run_in_executor(
+        _get_ocr_pool(), _ocr_worker, image, side_len, engine
+    )
 
 
 def _shutdown_ocr_pool():
@@ -814,6 +899,7 @@ async def process_img(
     img_link: str,
     semaphore: asyncio.Semaphore,
     coord_status: bool = False,
+    ocr_engine: str | None = None,
 ) -> dict | str | None:
     async with semaphore:
         try:
@@ -853,7 +939,7 @@ async def process_img(
                 ("right-center", _crop_right_center_coordinate_region(img)),
             ):
                 roi_processed = debug_extractor.enhance_image_quality(roi)
-                roi_results = await _ocr_extract(roi_processed)
+                roi_results = await _ocr_extract(roi_processed, engine=ocr_engine)
                 fast_roi_passes += 1
                 roi_coordinates = _find_coordinate_pair(roi_results, coord_status)
                 logger.debug(
@@ -873,7 +959,7 @@ async def process_img(
 
             # OCR the full image only when no edge or corner region produced a pair.
             img_processed = debug_extractor.enhance_image_quality(img)
-            ocr_results = await _ocr_extract(img_processed)
+            ocr_results = await _ocr_extract(img_processed, engine=ocr_engine)
             roi_coordinates = _find_coordinate_pair(ocr_results, coord_status)
             roi_passes = fast_roi_passes + 1
             if roi_coordinates is None:
@@ -888,7 +974,9 @@ async def process_img(
                         break
                     crop = img.crop((left, top, right, bottom))
                     crop_processed = debug_extractor.enhance_image_quality(crop)
-                    crop_results = await _ocr_extract(crop_processed)
+                    crop_results = await _ocr_extract(
+                        crop_processed, engine=ocr_engine
+                    )
                     roi_passes += 1
                     roi_coordinates = _find_coordinate_pair(crop_results, coord_status)
                     if roi_coordinates is not None:
@@ -915,7 +1003,9 @@ async def process_img(
                         (w * 2, h * 2), Image.Resampling.LANCZOS
                     )
                 )
-                upscale_ocr_results = await _ocr_extract(upscaled, side_len=2048)
+                upscale_ocr_results = await _ocr_extract(
+                    upscaled, side_len=2048, engine=ocr_engine
+                )
                 upscale_coordinates = _find_coordinate_pair(
                     upscale_ocr_results, coord_status
                 )
@@ -924,7 +1014,9 @@ async def process_img(
                 if upscale_ocr_results:
                     ocr_results = upscale_ocr_results
                 original_rgb = np.array(img.convert("RGB"))
-                original_ocr_results = await _ocr_extract(original_rgb)
+                original_ocr_results = await _ocr_extract(
+                    original_rgb, engine=ocr_engine
+                )
                 original_coordinates = _find_coordinate_pair(
                     original_ocr_results, coord_status
                 )
@@ -1133,11 +1225,12 @@ async def check_img(
     img_urls: list,
     coord_status: bool = False,
     diagnostic_log_path: str | Path | None = None,
+    ocr_engine: str | None = None,
 ) -> list:
     """PaddleOCR PP-OCRv6 смотрит фотографию и ищет координаты на нём"""
 
     if diagnostic_log_path is None:
-        return await _check_img(img_urls, coord_status)
+        return await _check_img(img_urls, coord_status, ocr_engine)
 
     context_id = uuid4().hex
 
@@ -1149,12 +1242,13 @@ async def check_img(
 
     try:
         logger.info(
-            "Начата OCR-задача: images=%s coord_status=%s",
+            "Начата OCR-задача: images=%s coord_status=%s engine=%s",
             len(img_urls),
             coord_status,
+            ocr_engine or OCR_ENGINE,
         )
 
-        return await _check_img(img_urls, coord_status)
+        return await _check_img(img_urls, coord_status, ocr_engine)
 
     finally:
         logger.info("Завершена OCR-задача")
@@ -1166,13 +1260,19 @@ async def check_img(
         ocr_log_context.reset(context_token)
 
 
-async def _check_img(img_urls: list, coord_status: bool = False) -> list:
+async def _check_img(
+    img_urls: list, coord_status: bool = False, ocr_engine: str | None = None
+) -> list:
     """Запускает OCR для списка изображений."""
+
+    started_at = time.perf_counter()
 
     semaphore = asyncio.Semaphore(max(4, OCR_WORKERS * 2))
 
     tasks = [
-        asyncio.create_task(process_img(img_link, semaphore, coord_status))
+        asyncio.create_task(
+            process_img(img_link, semaphore, coord_status, ocr_engine)
+        )
         for img_link in img_urls
     ]
 
@@ -1228,7 +1328,16 @@ async def _check_img(img_urls: list, coord_status: bool = False) -> list:
 
     logger.info(f"Ошибок: {stats['errors']}")
 
-    return [coordinates, f"{len(coordinates)}/{len(img_urls)}"]
+    elapsed = time.perf_counter() - started_at
+
+    logger.info(
+        "OCR завершён: elapsed=%.1fs engine=%s workers=%s",
+        elapsed,
+        ocr_engine or OCR_ENGINE,
+        OCR_WORKERS,
+    )
+
+    return [coordinates, f"{len(coordinates)}/{len(img_urls)} ({elapsed:.0f} с)"]
 
 
 async def stop() -> str:
